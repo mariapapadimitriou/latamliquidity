@@ -1,0 +1,22 @@
+# Bloomberg API packages
+# blpapi  — required by xbbg; install from Bloomberg SDK:
+#   pip install --index-url https://bcms.bloomberg.com/pip/simple blpapi
+# bql     — available inside Bloomberg-connected Python environments
+# xbbg    — clean Python wrapper for Bloomberg BDH/BDS/BDIB:
+#   pip install xbbg
+
+xbbg>=0.1.13
+
+# Standard data stack
+pandas>=2.0.0
+numpy>=1.24.0
+pyarrow>=12.0.0
+
+# Dashboard
+plotly>=5.18.0
+dash>=2.14.0
+dash-bootstrap-components>=1.5.0
+
+# Utilities
+tqdm>=4.65.0
+python-dateutil>=2.8.2
