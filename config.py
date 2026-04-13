@@ -24,10 +24,6 @@ END_DATE   = date(2026, 3, 31)
 # Bloomberg IntradayBarRequest: bar size in minutes
 BAR_INTERVAL_MINUTES = 20
 
-# Bloomberg limits intraday requests to ~140 calendar days per call.
-# We chunk the full year-long range into segments of this size.
-INTRADAY_CHUNK_DAYS = 130
-
 # ---------------------------------------------------------------------------
 # Cache layout  (created automatically by the pipeline)
 # ---------------------------------------------------------------------------

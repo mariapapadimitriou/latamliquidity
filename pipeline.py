@@ -4,13 +4,13 @@ LATAM ETF Liquidity data pipeline.
 
 Step 1 — BQL holdings
     Query Bloomberg BQL for the constituents of EWW, ECH, EWZ.
-    Result is cached to  cache/holdings.parquet.
+    Result cached to  cache/holdings.parquet.
 
-Step 2 — BDH intraday volume  (IntradayBarRequest)
+Step 2 — BDH intraday volume  (xbbg.blp.bdib)
     For every constituent retrieved above, fetch 20-minute PX_VOLUME
     bars from 2025-03-01 to 2026-03-31.
-    Bloomberg limits each IntradayBarRequest to ~130 calendar days, so
-    the full range is automatically split into chunks.
+    xbbg.bdib() makes one Bloomberg call per business day; the client
+    iterates internally so the pipeline sees a single call per security.
     Each security's data is cached to  cache/volume/<ticker>.parquet.
 
 Usage:
@@ -26,7 +26,7 @@ Usage:
 from __future__ import annotations
 
 import logging
-from datetime import datetime, date, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -38,7 +38,6 @@ from config import (
     ETF_UNIVERSE,
     START_DATE, END_DATE,
     BAR_INTERVAL_MINUTES,
-    INTRADAY_CHUNK_DAYS,
     CACHE_DIR,
     HOLDINGS_CACHE,
     VOLUME_CACHE_DIR,
@@ -46,30 +45,6 @@ from config import (
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# Date chunking helper
-# ---------------------------------------------------------------------------
-
-def _date_chunks(
-    start: date, end: date, chunk_days: int = INTRADAY_CHUNK_DAYS
-) -> list[tuple[date, date]]:
-    """
-    Split [start, end] into non-overlapping segments of at most
-    ``chunk_days`` calendar days (Bloomberg IntradayBarRequest limit).
-    """
-    chunks = []
-    cur = start
-    while cur <= end:
-        chunk_end = min(cur + timedelta(days=chunk_days - 1), end)
-        chunks.append((cur, chunk_end))
-        cur = chunk_end + timedelta(days=1)
-    return chunks
-
-
-# ---------------------------------------------------------------------------
-# Pipeline
-# ---------------------------------------------------------------------------
 
 class LiquidityPipeline:
     """
@@ -79,7 +54,7 @@ class LiquidityPipeline:
     ----------
     client : BloombergClient
         An already-connected BloombergClient.  If None, a new one is
-        created and the caller is responsible for connecting it.
+        created but the caller must call ``.connect()`` before running.
     """
 
     def __init__(self, client: Optional[BloombergClient] = None) -> None:
@@ -99,8 +74,7 @@ class LiquidityPipeline:
         -------
         etf_ticker | holding_ticker | holding_name | weight_pct | country
 
-        If ``force_refresh`` is False and a cache file exists, the cache
-        is returned without querying Bloomberg.
+        Reads from cache unless ``force_refresh=True``.
         """
         if not force_refresh and HOLDINGS_CACHE.exists():
             logger.info("Holdings loaded from cache: %s", HOLDINGS_CACHE)
@@ -121,66 +95,49 @@ class LiquidityPipeline:
         return df
 
     # ------------------------------------------------------------------
-    # Step 2 — Intraday volume via BDH (IntradayBarRequest)
+    # Step 2 — Intraday volume via xbbg BDH (bdib)
     # ------------------------------------------------------------------
 
     def _cache_path(self, ticker: str) -> Path:
-        safe_name = (
+        safe = (
             ticker
             .replace(" ", "_")
             .replace("/", "-")
             .replace("\\", "-")
         )
-        return Path(VOLUME_CACHE_DIR) / f"{safe_name}.parquet"
+        return Path(VOLUME_CACHE_DIR) / f"{safe}.parquet"
 
     def load_volume_for_security(
         self, ticker: str, force_refresh: bool = False
     ) -> pd.DataFrame:
         """
-        Fetch intraday 20-minute PX_VOLUME bars for a single security
-        over the full date range defined in config.py.
+        Fetch 20-minute PX_VOLUME bars for one security over the full
+        date range defined in config.py.
 
-        Bloomberg's IntradayBarRequest only accepts one security at a
-        time, so we loop per-ticker.  The full date range is split into
-        ``INTRADAY_CHUNK_DAYS``-day chunks to respect Bloomberg limits.
+        Delegates to ``BloombergClient.get_intraday_bars()``, which uses
+        ``xbbg.blp.bdib()`` and iterates over business days internally.
         """
         cache_path = self._cache_path(ticker)
 
         if not force_refresh and cache_path.exists():
             return pd.read_parquet(cache_path)
 
-        chunks = _date_chunks(START_DATE, END_DATE, INTRADAY_CHUNK_DAYS)
-        frames: list[pd.DataFrame] = []
+        start_dt = datetime(START_DATE.year, START_DATE.month, START_DATE.day)
+        end_dt   = datetime(END_DATE.year,   END_DATE.month,   END_DATE.day, 23, 59, 59)
 
-        for chunk_start, chunk_end in chunks:
-            # Use full calendar-day window; Bloomberg returns bars within
-            # actual exchange trading hours automatically.
-            start_dt = datetime(chunk_start.year, chunk_start.month, chunk_start.day,  0,  0, 0)
-            end_dt   = datetime(chunk_end.year,   chunk_end.month,   chunk_end.day,   23, 59, 59)
+        df = self.client.get_intraday_bars(
+            security   = ticker,
+            start_dt   = start_dt,
+            end_dt     = end_dt,
+            interval   = BAR_INTERVAL_MINUTES,
+            event_type = "TRADE",
+        )
 
-            try:
-                chunk_df = self.client.get_intraday_bars(
-                    security  = ticker,
-                    start_dt  = start_dt,
-                    end_dt    = end_dt,
-                    interval  = BAR_INTERVAL_MINUTES,
-                    event_type= "TRADE",
-                )
-                if not chunk_df.empty:
-                    frames.append(chunk_df)
-            except Exception as exc:
-                logger.error(
-                    "IntradayBarRequest failed for %s [%s–%s]: %s",
-                    ticker, chunk_start, chunk_end, exc,
-                )
+        if df.empty:
+            return df
 
-        if not frames:
-            return pd.DataFrame()
-
-        df = pd.concat(frames, ignore_index=True)
         df.drop_duplicates(subset=["time", "security"], inplace=True)
         df.sort_values("time", inplace=True, ignore_index=True)
-
         df.to_parquet(cache_path, index=False)
         return df
 
@@ -192,8 +149,8 @@ class LiquidityPipeline:
         """
         Fetch intraday volume for every unique ticker in ``holdings``.
 
-        After fetching, the volume DataFrame is enriched with holdings
-        metadata (ETF parent, country, constituent weight).
+        The resulting DataFrame is enriched with holdings metadata
+        (parent ETF, country, constituent weight).
 
         Returns
         -------
@@ -206,7 +163,7 @@ class LiquidityPipeline:
         logger.info("Fetching intraday volume for %d securities...", len(tickers))
 
         frames: list[pd.DataFrame] = []
-        for ticker in tqdm(tickers, desc="BDH volume", unit="sec"):
+        for ticker in tqdm(tickers, desc="BDH (bdib)", unit="sec"):
             try:
                 df = self.load_volume_for_security(ticker, force_refresh=force_refresh)
                 if not df.empty:
@@ -220,9 +177,7 @@ class LiquidityPipeline:
 
         volume = pd.concat(frames, ignore_index=True)
 
-        # ------------------------------------------------------------------
         # Enrich with holdings metadata
-        # ------------------------------------------------------------------
         meta = (
             holdings[["holding_ticker", "holding_name", "etf_ticker", "country", "weight_pct"]]
             .drop_duplicates(subset=["holding_ticker"])
@@ -234,7 +189,6 @@ class LiquidityPipeline:
             how      = "left",
         )
 
-        # Derived time columns used by the dashboard
         volume["time"]        = pd.to_datetime(volume["time"])
         volume["date"]        = volume["time"].dt.date
         volume["time_bucket"] = volume["time"].dt.strftime("%H:%M")
@@ -246,18 +200,14 @@ class LiquidityPipeline:
     # Main entry point
     # ------------------------------------------------------------------
 
-    def run(
-        self, force_refresh: bool = False
-    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def run(self, force_refresh: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
         """
         Execute the full pipeline.
 
         Returns
         -------
-        holdings : pd.DataFrame
-            ETF constituents with weights.
-        volume   : pd.DataFrame
-            Intraday 20-min bars for all constituents, Mar 2025 – Mar 2026.
+        holdings : pd.DataFrame   — ETF constituents with weights
+        volume   : pd.DataFrame   — 20-min bars for all constituents
         """
         holdings = self.load_holdings(force_refresh=force_refresh)
         volume   = self.load_all_volumes(holdings, force_refresh=force_refresh)

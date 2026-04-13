@@ -2,9 +2,9 @@
 bloomberg_client.py
 Thin wrappers around Bloomberg's two Python interfaces:
 
-  BQL  (bql library)     — used for ETF holdings via fund_holdings()
-  BDH  (blpapi library)  — IntradayBarRequest is the API-level equivalent of
-                           intraday BDH; returns OHLCV bars at any interval.
+  BQL  (bql library)   — ETF holdings via fund_holdings()
+  BDH  (xbbg library)  — intraday bars via xbbg.blp.bdib(), which wraps
+                         Bloomberg's IntradayBarRequest with a clean Python API
 
 The client is usable as a context manager:
 
@@ -16,7 +16,7 @@ The client is usable as a context manager:
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional
 
 import pandas as pd
@@ -27,18 +27,18 @@ logger = logging.getLogger(__name__)
 # Optional imports — graceful degradation when Bloomberg is unavailable
 # ---------------------------------------------------------------------------
 try:
-    import blpapi          # noqa: F401
-    _HAS_BLPAPI = True
-except ImportError:
-    _HAS_BLPAPI = False
-    logger.warning("blpapi not found — Bloomberg terminal / B-PIPE connection required.")
-
-try:
     import bql as _bql_mod  # noqa: F401
     _HAS_BQL = True
 except ImportError:
     _HAS_BQL = False
     logger.warning("bql not found — Bloomberg terminal / B-PIPE connection required.")
+
+try:
+    from xbbg import blp as _xblp  # noqa: F401
+    _HAS_XBBG = True
+except ImportError:
+    _HAS_XBBG = False
+    logger.warning("xbbg not found — install with: pip install xbbg")
 
 
 # ---------------------------------------------------------------------------
@@ -49,64 +49,33 @@ class BloombergClient:
     """
     Unified Bloomberg API client.
 
-    Parameters
-    ----------
-    host : str
-        Bloomberg server host (default: localhost for Desktop API).
-    port : int
-        Bloomberg server port (default: 8194).
+    BQL (bql.Service) is used for cross-sectional queries (holdings).
+    xbbg (blp.bdib) is used for intraday time-series; it manages its own
+    Bloomberg connection so no manual session setup is required.
     """
 
-    def __init__(self, host: str = "localhost", port: int = 8194) -> None:
-        self.host = host
-        self.port = port
-        self._session: Optional[object]  = None
-        self._ref_data_svc: Optional[object] = None
-        self._bql_svc: Optional[object]  = None
+    def __init__(self) -> None:
+        self._bql_svc: Optional[object] = None
 
     # ------------------------------------------------------------------
     # Session management
     # ------------------------------------------------------------------
 
     def connect(self) -> "BloombergClient":
-        """Open the blpapi session and BQL service."""
-        if not _HAS_BLPAPI:
+        """Initialise the BQL service. xbbg handles its own connection."""
+        if not _HAS_BQL:
             raise RuntimeError(
-                "blpapi is not installed.  Install it from the Bloomberg SDK:\n"
-                "  pip install --index-url https://bcms.bloomberg.com/pip/simple blpapi"
+                "bql is not installed.  It is available inside Bloomberg-connected "
+                "Python environments (Bloomberg Terminal or B-PIPE)."
             )
-
-        import blpapi  # local import after guard
-
-        opts = blpapi.SessionOptions()
-        opts.setServerHost(self.host)
-        opts.setServerPort(self.port)
-
-        self._session = blpapi.Session(opts)
-        if not self._session.start():
-            raise ConnectionError(
-                f"Bloomberg session failed to start at {self.host}:{self.port}"
-            )
-
-        if not self._session.openService("//blp/refdata"):
-            raise ConnectionError("Could not open Bloomberg //blp/refdata service")
-
-        self._ref_data_svc = self._session.getService("//blp/refdata")
-        logger.info("Bloomberg blpapi session established (%s:%s)", self.host, self.port)
-
-        if _HAS_BQL:
-            import bql
-            self._bql_svc = bql.Service()
-            logger.info("BQL service connected")
-
+        import bql
+        self._bql_svc = bql.Service()
+        logger.info("BQL service connected")
         return self
 
     def disconnect(self) -> None:
-        """Stop the blpapi session."""
-        if self._session is not None:
-            self._session.stop()
-            self._session = None
-            logger.info("Bloomberg session stopped")
+        """No-op: xbbg and bql each manage their own connections."""
+        pass
 
     def __enter__(self) -> "BloombergClient":
         return self.connect()
@@ -122,7 +91,7 @@ class BloombergClient:
         """
         Fetch ETF constituent holdings via BQL ``fund_holdings()``.
 
-        Uses the BQL query:
+        BQL query issued:
 
             get(
                 fund_holdings().ticker,
@@ -142,7 +111,6 @@ class BloombergClient:
         import bql
 
         etf_list = "[" + ", ".join(f"'{t}'" for t in etf_tickers) + "]"
-
         query = f"""
             get(
                 fund_holdings().ticker,
@@ -155,10 +123,8 @@ class BloombergClient:
         logger.info("Executing BQL holdings query for %s", etf_tickers)
         response = self._bql_svc.execute(query)
 
-        # ------------------------------------------------------------------
-        # Parse response.  bql.combined_df() flattens the multi-field result
-        # into a single DataFrame; the index contains the ETF ticker.
-        # ------------------------------------------------------------------
+        # bql.combined_df() flattens the multi-field response; the index
+        # carries the ETF ticker (ID column).
         try:
             df = bql.combined_df(response)
             df = df.reset_index()
@@ -172,32 +138,29 @@ class BloombergClient:
                     pass
             if not frames:
                 return _empty_holdings()
-            # Merge on the ID column (ETF ticker)
             df = frames[0]
             for other in frames[1:]:
                 merge_keys = [c for c in ["ID", "DATE"] if c in df.columns and c in other.columns]
-                df = df.merge(other, on=merge_keys, how="outer") if merge_keys else pd.concat([df, other], axis=1)
+                df = (
+                    df.merge(other, on=merge_keys, how="outer")
+                    if merge_keys
+                    else pd.concat([df, other], axis=1)
+                )
 
         df = _normalise_columns(df)
 
-        # Bloomberg column names from the BQL fund_holdings() response vary
-        # slightly by terminal version.  Map any recognised variant to our
-        # canonical names.
+        # Map recognised BQL column name variants to canonical names.
         col_map = {
-            # ID column (ETF parent ticker)
-            "id":                         "etf_ticker",
-            # holding ticker
-            "fund_holdings__ticker":      "holding_ticker",
-            "fund_holdings_ticker":       "holding_ticker",
-            "ticker":                     "holding_ticker",
-            # holding name
-            "fund_holdings__name":        "holding_name",
-            "fund_holdings_name":         "holding_name",
-            "name":                       "holding_name",
-            # weight (decimal or percent — normalised below)
-            "fund_holdings__weight":      "weight_pct",
-            "fund_holdings_weight":       "weight_pct",
-            "weight":                     "weight_pct",
+            "id":                      "etf_ticker",
+            "fund_holdings__ticker":   "holding_ticker",
+            "fund_holdings_ticker":    "holding_ticker",
+            "ticker":                  "holding_ticker",
+            "fund_holdings__name":     "holding_name",
+            "fund_holdings_name":      "holding_name",
+            "name":                    "holding_name",
+            "fund_holdings__weight":   "weight_pct",
+            "fund_holdings_weight":    "weight_pct",
+            "weight":                  "weight_pct",
         }
         df.rename(columns={k: v for k, v in col_map.items() if k in df.columns}, inplace=True)
 
@@ -205,12 +168,9 @@ class BloombergClient:
             if col not in df.columns:
                 df[col] = pd.NA
 
-        # Normalise weight to percentage (Bloomberg sometimes returns decimals)
+        # Normalise weight to percentage (Bloomberg may return decimal fractions)
         w = pd.to_numeric(df["weight_pct"], errors="coerce")
-        if w.dropna().max() <= 1.05:        # looks like a decimal → multiply
-            df["weight_pct"] = (w * 100).round(4)
-        else:
-            df["weight_pct"] = w.round(4)
+        df["weight_pct"] = ((w * 100) if w.dropna().max() <= 1.05 else w).round(4)
 
         df.dropna(subset=["holding_ticker"], inplace=True)
         df.reset_index(drop=True, inplace=True)
@@ -219,7 +179,7 @@ class BloombergClient:
         return df[["etf_ticker", "holding_ticker", "holding_name", "weight_pct"]].copy()
 
     # ------------------------------------------------------------------
-    # BDH — intraday bars (IntradayBarRequest)
+    # BDH — intraday bars via xbbg.blp.bdib()
     # ------------------------------------------------------------------
 
     def get_intraday_bars(
@@ -231,101 +191,76 @@ class BloombergClient:
         event_type: str = "TRADE",
     ) -> pd.DataFrame:
         """
-        Fetch intraday OHLCV bars via Bloomberg ``IntradayBarRequest``.
+        Fetch intraday OHLCV bars using ``xbbg.blp.bdib()``.
 
-        This is the blpapi equivalent of the terminal's intraday BDH with
-        ``BarSize=<interval>`` and ``BarType=T`` (TRADE).
+        ``bdib`` wraps Bloomberg's IntradayBarRequest and accepts one
+        trading day per call, so this method iterates over business days
+        in [start_dt, end_dt] and concatenates the results.
 
-        Bloomberg returns bars in UTC.  The ``time`` column in the output
-        is a tz-naive UTC datetime.
+        Bloomberg returns bar timestamps in UTC.
 
         Parameters
         ----------
         security   : Bloomberg identifier, e.g. 'AMXL MM Equity'
-        start_dt   : start of the requested window (UTC)
-        end_dt     : end of the requested window (UTC)
+        start_dt   : start of the requested window
+        end_dt     : end of the requested window
         interval   : bar width in minutes (default 20)
-        event_type : Bloomberg event type (default 'TRADE')
+        event_type : Bloomberg event type — 'TRADE', 'BID', 'ASK', etc.
 
         Returns
         -------
         pd.DataFrame
             Columns: time | open | high | low | close | volume | num_events | security
         """
-        if not _HAS_BLPAPI or self._ref_data_svc is None:
-            raise RuntimeError("blpapi ref-data service is not available")
+        if not _HAS_XBBG:
+            raise RuntimeError(
+                "xbbg is not installed.  Install it with: pip install xbbg"
+            )
 
-        import blpapi
+        from xbbg import blp
 
-        request = self._ref_data_svc.createRequest("IntradayBarRequest")
-        request.set("security",      security)
-        request.set("eventType",     event_type)
-        request.set("interval",      interval)
-        request.set("startDateTime", _py_dt_to_blp(start_dt))
-        request.set("endDateTime",   _py_dt_to_blp(end_dt))
+        business_days = pd.bdate_range(start_dt.date(), end_dt.date())
+        frames: list[pd.DataFrame] = []
 
-        logger.debug(
-            "IntradayBarRequest: %s  %s → %s  (%d-min bars)",
-            security, start_dt.date(), end_dt.date(), interval,
-        )
-        self._session.sendRequest(request)
+        for day in business_days:
+            try:
+                df = blp.bdib(
+                    ticker   = security,
+                    dt       = day,
+                    typ      = event_type,
+                    interval = interval,
+                )
+                if df is not None and not df.empty:
+                    frames.append(df)
+            except Exception as exc:
+                logger.warning("bdib error — %s on %s: %s", security, day.date(), exc)
 
-        bars: list[dict] = []
-
-        while True:
-            event = self._session.nextEvent(timeout=10_000)  # 10 s timeout
-
-            for msg in event:
-                if msg.hasElement("responseError"):
-                    err = str(msg.getElement("responseError"))
-                    logger.error("Bloomberg responseError for %s: %s", security, err)
-                    return _empty_bars(security)
-
-                if not msg.hasElement("barData"):
-                    continue
-
-                bar_data = msg.getElement("barData")
-                if not bar_data.hasElement("barTickData"):
-                    continue
-
-                tick_data = bar_data.getElement("barTickData")
-                for i in range(tick_data.numValues()):
-                    bar = tick_data.getValueAsElement(i)
-                    bars.append({
-                        "time":       bar.getElementAsDatetime("time"),
-                        "open":       bar.getElementAsFloat("open"),
-                        "high":       bar.getElementAsFloat("high"),
-                        "low":        bar.getElementAsFloat("low"),
-                        "close":      bar.getElementAsFloat("close"),
-                        "volume":     bar.getElementAsInteger("volume"),
-                        "num_events": bar.getElementAsInteger("numEvents"),
-                    })
-
-            if event.eventType() == blpapi.Event.RESPONSE:
-                break
-
-        if not bars:
+        if not frames:
             logger.warning(
                 "No intraday data for %s  [%s → %s]",
                 security, start_dt.date(), end_dt.date(),
             )
             return _empty_bars(security)
 
-        df = pd.DataFrame(bars)
-        df["time"]     = pd.to_datetime(df["time"])
-        df["security"] = security
-        return df
+        result = pd.concat(frames)
+
+        # xbbg returns a DatetimeIndex; promote it to a regular column
+        result.index.name = "time"
+        result = result.reset_index()
+
+        # Normalise column names (xbbg may use camelCase for numEvents)
+        result.columns = result.columns.str.lower()
+        result.rename(columns={"numevents": "num_events"}, inplace=True, errors="ignore")
+
+        result["time"]     = pd.to_datetime(result["time"])
+        result["security"] = security
+
+        return result
 
 
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
-
-def _py_dt_to_blp(dt: datetime):
-    """Convert a Python datetime to a blpapi.Datetime."""
-    import blpapi
-    return blpapi.Datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
-
 
 def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Lower-case column names and replace punctuation with underscores."""

@@ -9,7 +9,7 @@ The pipeline has two stages:
 | Stage | API | What it does |
 |-------|-----|--------------|
 | 1 | **BQL** `fund_holdings()` | Fetches the constituent holdings of **EWW**, **ECH**, and **EWZ** |
-| 2 | **BDH** `IntradayBarRequest` | Fetches 20-min intraday `PX_VOLUME` bars for every constituent, March 2025 – March 2026 |
+| 2 | **BDH** `xbbg.blp.bdib()` | Fetches 20-min intraday `PX_VOLUME` bars for every constituent, March 2025 – March 2026 |
 
 Data is cached locally as Parquet files so Bloomberg is only queried once.
 
@@ -33,11 +33,12 @@ latamliquidity/
 
 Standard packages (install from PyPI):
 ```
-pip install pandas numpy pyarrow plotly dash dash-bootstrap-components tqdm python-dateutil
+pip install xbbg pandas numpy pyarrow plotly dash dash-bootstrap-components tqdm python-dateutil
 ```
 
 Bloomberg packages (require Bloomberg terminal / B-PIPE):
 ```
+# blpapi is a dependency of xbbg; install from Bloomberg SDK if not auto-resolved:
 pip install --index-url https://bcms.bloomberg.com/pip/simple blpapi
 # bql is pre-installed in Bloomberg-connected Python environments
 ```
@@ -83,6 +84,6 @@ python dashboard.py
 
 ## Notes
 
-- Bloomberg's `IntradayBarRequest` returns bars in **UTC**.  All time axes in the dashboard are UTC.
-- Bloomberg limits each `IntradayBarRequest` to ~130 calendar days.  The pipeline automatically chunks the full one-year range into segments and concatenates the results.
+- `xbbg.blp.bdib()` returns bars in **UTC**.  All time axes in the dashboard are UTC.
+- `bdib()` accepts one trading day per call; the pipeline iterates over business days internally and concatenates the results.
 - Each constituent's volume data is cached in a separate Parquet file under `cache/volume/`.  Re-running `run_pipeline.py` without `--refresh` skips any already-cached tickers.
