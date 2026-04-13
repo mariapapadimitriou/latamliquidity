@@ -16,7 +16,7 @@ The client is usable as a context manager:
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 import pandas as pd
@@ -185,25 +185,23 @@ class BloombergClient:
     def get_intraday_bars(
         self,
         security: str,
-        start_dt: datetime,
-        end_dt: datetime,
+        dt: "date",
         interval: int = 20,
         event_type: str = "TRADE",
     ) -> pd.DataFrame:
         """
-        Fetch intraday OHLCV bars using ``xbbg.blp.bdib()``.
+        Fetch intraday OHLCV bars for **one trading day** using
+        ``xbbg.blp.bdib()``.
 
-        ``bdib`` wraps Bloomberg's IntradayBarRequest and accepts one
-        trading day per call, so this method iterates over business days
-        in [start_dt, end_dt] and concatenates the results.
+        One call = one day.  The pipeline is responsible for iterating
+        over dates and skipping days already in the cache.
 
         Bloomberg returns bar timestamps in UTC.
 
         Parameters
         ----------
         security   : Bloomberg identifier, e.g. 'AMXL MM Equity'
-        start_dt   : start of the requested window
-        end_dt     : end of the requested window
+        dt         : the trading date to fetch
         interval   : bar width in minutes (default 20)
         event_type : Bloomberg event type — 'TRADE', 'BID', 'ASK', etc.
 
@@ -211,6 +209,8 @@ class BloombergClient:
         -------
         pd.DataFrame
             Columns: time | open | high | low | close | volume | num_events | security
+            Empty DataFrame (correct schema) when the security did not
+            trade on ``dt``.
         """
         if not _HAS_XBBG:
             raise RuntimeError(
@@ -219,43 +219,23 @@ class BloombergClient:
 
         from xbbg import blp
 
-        business_days = pd.bdate_range(start_dt.date(), end_dt.date())
-        frames: list[pd.DataFrame] = []
+        df = blp.bdib(ticker=security, dt=dt, typ=event_type, interval=interval)
 
-        for day in business_days:
-            try:
-                df = blp.bdib(
-                    ticker   = security,
-                    dt       = day,
-                    typ      = event_type,
-                    interval = interval,
-                )
-                if df is not None and not df.empty:
-                    frames.append(df)
-            except Exception as exc:
-                logger.warning("bdib error — %s on %s: %s", security, day.date(), exc)
-
-        if not frames:
-            logger.warning(
-                "No intraday data for %s  [%s → %s]",
-                security, start_dt.date(), end_dt.date(),
-            )
+        if df is None or df.empty:
             return _empty_bars(security)
 
-        result = pd.concat(frames)
-
         # xbbg returns a DatetimeIndex; promote it to a regular column
-        result.index.name = "time"
-        result = result.reset_index()
+        df.index.name = "time"
+        df = df.reset_index()
 
         # Normalise column names (xbbg may use camelCase for numEvents)
-        result.columns = result.columns.str.lower()
-        result.rename(columns={"numevents": "num_events"}, inplace=True, errors="ignore")
+        df.columns = df.columns.str.lower()
+        df.rename(columns={"numevents": "num_events"}, inplace=True, errors="ignore")
 
-        result["time"]     = pd.to_datetime(result["time"])
-        result["security"] = security
+        df["time"]     = pd.to_datetime(df["time"])
+        df["security"] = security
 
-        return result
+        return df
 
 
 # ---------------------------------------------------------------------------
