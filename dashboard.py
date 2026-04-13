@@ -59,7 +59,7 @@ def load_cached_data() -> tuple[pd.DataFrame, pd.DataFrame]:
         logger.warning("No holdings cache found at %s", HOLDINGS_CACHE)
 
     volume_parts: list[pd.DataFrame] = []
-    for f in sorted(Path(VOLUME_CACHE_DIR).glob("*.parquet")):
+    for f in sorted(Path(VOLUME_CACHE_DIR).rglob("*.parquet")):
         try:
             volume_parts.append(pd.read_parquet(f))
         except Exception as exc:
