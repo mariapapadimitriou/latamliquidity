@@ -1,0 +1,17 @@
+# Bloomberg API packages (installed from Bloomberg terminal SDK, not PyPI)
+# blpapi      >= 3.20.0   -- pip install --index-url=https://bcms.bloomberg.com/pip/simple blpapi
+# bql         >= 2.0.0    -- available inside Bloomberg-connected Python environments
+
+# Standard data stack
+pandas>=2.0.0
+numpy>=1.24.0
+pyarrow>=12.0.0
+
+# Dashboard
+plotly>=5.18.0
+dash>=2.14.0
+dash-bootstrap-components>=1.5.0
+
+# Utilities
+tqdm>=4.65.0
+python-dateutil>=2.8.2
